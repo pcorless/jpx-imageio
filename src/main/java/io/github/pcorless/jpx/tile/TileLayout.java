@@ -20,7 +20,9 @@
  *   opj_tcd_cblk_dec_t / opj_tcd_precinct_t / opj_tcd_band_t / opj_tcd_resolution_t /
  *   opj_tcd_tilecomp_t, and opj_int_ceildiv / ceildivpow2 / floordivpow2.
  *   Changed: plain Java objects built fresh per tile (no buffer reuse); a code-block keeps its
- *   data chunks as (offset, length) into the source arrays; overflow checks use long.
+ *   data chunks as (offset, length) into the source arrays; overflow checks use long; the
+ *   structures built count against the decode's WorkLimit and segment arrays grow by doubling
+ *   (GH-6).
  *   Geometry: ITU-T T.800 B.5-B.7.
  */
 /*
@@ -108,6 +110,7 @@ import io.github.pcorless.jpx.JpxException;
 import io.github.pcorless.jpx.codestream.Codestream;
 import io.github.pcorless.jpx.codestream.Codestream.ComponentCoding;
 import io.github.pcorless.jpx.codestream.Codestream.TileCoding;
+import io.github.pcorless.jpx.internal.WorkLimit;
 import io.github.pcorless.jpx.tier2.TagTree;
 
 /** The resolution / band / precinct / code-block structure of one tile (T.800 Annex B). */
@@ -131,6 +134,8 @@ public final class TileLayout {
         public int numNewPasses;
         public int numSegs;
         public int realNumSegs;
+        /** Coding passes the packet headers have announced for this code-block so far. */
+        public int passes;
         public Segment[] segs = new Segment[0];
         /** Data chunks: source array and offset/length, in order. */
         public byte[][] chunkData = new byte[2][];
@@ -148,7 +153,7 @@ public final class TileLayout {
 
         public Segment segment(int index) {
             if (index >= segs.length) {
-                Segment[] n = java.util.Arrays.copyOf(segs, Math.max(index + 1, segs.length + 10));
+                Segment[] n = java.util.Arrays.copyOf(segs, Math.max(index + 1, Math.max(10, segs.length * 2)));
                 for (int i = segs.length; i < n.length; i++) n[i] = new Segment();
                 segs = n;
             }
@@ -301,8 +306,23 @@ public final class TileLayout {
     /** Guard against hostile parameters: total code-blocks and precincts per tile. */
     private static final long MAX_ELEMENTS = 1L << 24;
 
+    /**
+     * A precinct or code-block counts as this many units of {@link WorkLimit}: with its tag trees and
+     * segment lists it takes a few hundred bytes, where a sample takes four.
+     */
+    public static final long ELEMENT_WEIGHT = 16;
+
     /** opj_tcd_init_tile (decoder half), with {@code reduce} resolution levels discarded. */
     public static TileLayout build(Codestream cs, int tileIndex, int reduce) throws JpxException {
+        return build(cs, tileIndex, reduce, WorkLimit.NONE);
+    }
+
+    /**
+     * As {@link #build(Codestream, int, int)}, charging what it builds (resolutions, bands, precincts,
+     * code-blocks) to {@code limit}: many tiles, each with thousands of components, cost nothing
+     * to declare.
+     */
+    public static TileLayout build(Codestream cs, int tileIndex, int reduce, WorkLimit limit) throws JpxException {
         TileCoding tcp = cs.coding(tileIndex);
         int p = tileIndex % cs.tilesX;
         int q = tileIndex / cs.tilesX;
@@ -315,7 +335,9 @@ public final class TileLayout {
         if (tileX0 < 0 || tileX1 <= tileX0 || tileY0 < 0 || tileY1 <= tileY0) {
             throw new JpxException("tile " + tileIndex + " is empty");
         }
-        long elements = 0;
+        long elements = 0, structures = 0;
+        // checked as the tile is built, so a hostile one fails before it is allocated
+        long budget = limit.remaining();
         Component[] comps = new Component[cs.components.length];
         for (int c = 0; c < comps.length; c++) {
             Codestream.Component ic = cs.components[c];
@@ -343,6 +365,7 @@ public final class TileLayout {
                 long numPrecincts = (long) pw * ph;
                 elements += numPrecincts;
                 if (elements > MAX_ELEMENTS) throw new JpxException("tile " + tileIndex + ": too many precincts");
+                if (ELEMENT_WEIGHT * elements > budget) throw WorkLimit.exceeded(limit.max());
                 int tlCbgX, tlCbgY, cbgWidthExp, cbgHeightExp, numBands;
                 if (r == 0) {
                     tlCbgX = tlPrcX;
@@ -399,6 +422,7 @@ public final class TileLayout {
                         int ch = Math.max(0, (brCblkY - tlCblkY) >> cblkHeightExp);
                         elements += (long) cw * ch;
                         if (elements > MAX_ELEMENTS) throw new JpxException("tile " + tileIndex + ": too many code-blocks");
+                        if (ELEMENT_WEIGHT * elements > budget) throw WorkLimit.exceeded(limit.max());
                         CodeBlock[] blocks = new CodeBlock[cw * ch];
                         for (int k = 0; k < blocks.length; k++) {
                             int cbx = tlCblkX + (k % cw) * (1 << cblkWidthExp);
@@ -413,7 +437,9 @@ public final class TileLayout {
                 resolutions[r] = new Resolution(rx0, ry0, rx1, ry1, pw, ph, bands);
             }
             comps[c] = new Component(cx0, cy0, cx1, cy1, numRes, minRes, resolutions);
+            structures += 1 + 4L * numRes; // the component, its resolutions and their bands
         }
+        limit.charge(structures + ELEMENT_WEIGHT * elements);
         return new TileLayout(tileIndex, tileX0, tileY0, tileX1, tileY1, tcp, comps);
     }
 }

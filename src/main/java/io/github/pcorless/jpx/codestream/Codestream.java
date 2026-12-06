@@ -270,22 +270,47 @@ public final class Codestream {
     /** A tile: its coding parameters and its tile-parts in codestream order. */
     public static final class Tile {
         public final int index;
-        public final TileCoding coding;
+        /**
+         * The tile's coding parameters: the main-header defaults, shared, until a tile-part header
+         * changes them ({@link #ownCoding()}), so a tile-part costs nothing per component.
+         */
+        public TileCoding coding;
+        private boolean ownCoding;
         public final List<TilePart> parts = new ArrayList<>();
         /** PPT segments by Zppt (null entries = not present); merged by {@link #packedHeaders()}. */
         final List<byte[]> ppt = new ArrayList<>();
         /** True once a tile-part header has given this tile its own POC (it then replaces the main header's). */
         boolean tilePocRead;
 
-        Tile(int index, TileCoding coding) {
+        Tile(int index, TileCoding defaults) {
             this.index = index;
-            this.coding = coding;
+            this.coding = defaults;
+        }
+
+        /** The tile's own coding parameters, copied from the defaults the first time they are changed. */
+        TileCoding ownCoding() {
+            if (!ownCoding) {
+                coding = coding.clone();
+                ownCoding = true;
+            }
+            return coding;
         }
 
         /** Total packet data length over all tile-parts. */
         public int dataLength() {
             int n = 0;
             for (TilePart p : parts) n += p.dataLength;
+            return n;
+        }
+
+        /**
+         * Bytes the tile's packet headers can come from: its packet data plus any PPT/PPM headers.
+         * Every packet takes at least one of them, so no tile has more packets than this.
+         */
+        public long headerBytes() {
+            long n = dataLength();
+            for (byte[] b : ppt) if (b != null) n += b.length;
+            for (TilePart p : parts) if (p.ppmHeaders != null) n += p.ppmHeaders.length;
             return n;
         }
 

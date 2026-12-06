@@ -20,6 +20,10 @@
  *   (the per-resolution dx/dy minimum).
  *   Changed: the resumable goto-based iterators became plain nested loops that emit the whole
  *   packet sequence up front; resolution precinct counts come from TileLayout (same formulas).
+ *   Bounded against hostile headers (GH-6): the sequence stops after as many packets as the tile
+ *   has header bytes (each packet takes at least one), the loops visit only component/resolution
+ *   pairs that have precincts, the include table is a hash set of the packets emitted, and every
+ *   step counts against the decode's WorkLimit.
  *   Progressions: ITU-T T.800 B.12.
  */
 /*
@@ -66,7 +70,10 @@ import io.github.pcorless.jpx.codestream.Codestream;
 import io.github.pcorless.jpx.codestream.Codestream.Poc;
 import io.github.pcorless.jpx.codestream.Codestream.TileCoding;
 import io.github.pcorless.jpx.codestream.Markers;
+import io.github.pcorless.jpx.internal.WorkLimit;
 import io.github.pcorless.jpx.tile.TileLayout;
+
+import java.util.Arrays;
 
 /** The order of a tile's packets: (layer, resolution, component, precinct) per packet. */
 public final class PacketIterator {
@@ -80,14 +87,30 @@ public final class PacketIterator {
     private final int[] dy;
     private final int[] numRes;
     private final int[][] pdx, pdy, pw, ph;
+    /** Per resolution, the components that have precincts at it, ascending. */
+    private final int[][] compsAt;
     private final int tx0, ty0, tx1, ty1;
-    private final boolean[] include;
     private final int stepC, stepR, stepL;
+    /** Packets already emitted (opj_pi include), as indices l * stepL + r * stepR + c * stepC + p. */
+    private final LongSet include;
+    /** Each packet takes at least one byte of header: no more packets than that can be read. */
+    private final long maxPackets;
+    /** Steps left in the decode's work limit; counted here and charged once at the end. */
+    private final long stepLimit;
+    private final long limitMax;
+    private long steps;
 
-    /** Cap on the include table, against hostile layer/precinct counts. */
-    private static final long MAX_INCLUDE = 1L << 28;
+    /** Thrown (without a stack trace) to end the sequence once it holds {@link #maxPackets}. */
+    private static final class Full extends RuntimeException {
+        Full() {
+            super(null, null, false, false);
+        }
+    }
 
-    private PacketIterator(Codestream cs, TileLayout tile) throws JpxException {
+    private static final Full FULL = new Full();
+
+    private PacketIterator(Codestream cs, TileLayout tile, long maxPackets, long stepLimit, long limitMax)
+            throws JpxException {
         TileCoding tcp = tile.coding;
         numComps = tile.components.length;
         dx = new int[numComps];
@@ -116,6 +139,15 @@ public final class PacketIterator {
                 maxPrec = Math.max(maxPrec, pw[c][r] * ph[c][r]);
             }
         }
+        compsAt = new int[maxRes][];
+        int[] list = new int[numComps];
+        for (int r = 0; r < maxRes; r++) {
+            int n = 0;
+            for (int c = 0; c < numComps; c++) {
+                if (r < numRes[c] && pw[c][r] > 0 && ph[c][r] > 0) list[n++] = c;
+            }
+            compsAt[r] = Arrays.copyOf(list, n);
+        }
         tx0 = tile.x0;
         ty0 = tile.y0;
         tx1 = tile.x1;
@@ -123,27 +155,43 @@ public final class PacketIterator {
         stepC = maxPrec;
         stepR = numComps * stepC;
         stepL = maxRes * stepR;
-        long size = (long) (tcp.numLayers + 1) * stepL;
-        if (size > MAX_INCLUDE) throw new JpxException("tile " + tile.tileIndex + ": too many packets");
-        include = new boolean[(int) size];
+        this.maxPackets = maxPackets;
+        this.stepLimit = stepLimit;
+        this.limitMax = limitMax;
+        include = new LongSet();
     }
 
-    /** The packet sequence of a tile (opj_pi_create_decode + opj_pi_next until false). */
+    /** The packet sequence of a tile, unbounded (tests and tools). */
     public static PacketIterator of(Codestream cs, TileLayout tile) throws JpxException {
-        PacketIterator pi = new PacketIterator(cs, tile);
+        return of(cs, tile, Long.MAX_VALUE, WorkLimit.NONE);
+    }
+
+    /**
+     * The packet sequence of a tile (opj_pi_create_decode + opj_pi_next until false), cut off after
+     * {@code maxPackets} packets: the number of header bytes the tile has, since every packet takes
+     * at least one, so the packets past it could never be read.
+     */
+    public static PacketIterator of(Codestream cs, TileLayout tile, long maxPackets, WorkLimit limit)
+            throws JpxException {
+        PacketIterator pi = new PacketIterator(cs, tile, maxPackets, limit.remaining(), limit.max());
         TileCoding tcp = tile.coding;
         int maxRes = 0;
         for (int n : pi.numRes) maxRes = Math.max(maxRes, n);
-        if (tcp.pocs.isEmpty()) {
-            // opj_pi_update_decode_not_poc
-            pi.run(tcp.progression, 0, 0, 0, maxRes, pi.numComps, tcp.numLayers);
-        } else {
-            // opj_pi_update_decode_poc: each entry in turn, sharing the include table
-            for (Poc poc : tcp.pocs) {
-                pi.run(poc.progression, poc.resStart, poc.compStart, 0, poc.resEnd, poc.compEnd,
-                        Math.min(poc.layerEnd, tcp.numLayers));
+        try {
+            if (tcp.pocs.isEmpty()) {
+                // opj_pi_update_decode_not_poc
+                pi.run(tcp.progression, 0, 0, 0, maxRes, pi.numComps, tcp.numLayers);
+            } else {
+                // opj_pi_update_decode_poc: each entry in turn, sharing the include table
+                for (Poc poc : tcp.pocs) {
+                    pi.run(poc.progression, poc.resStart, poc.compStart, 0, poc.resEnd, poc.compEnd,
+                            Math.min(poc.layerEnd, tcp.numLayers));
+                }
             }
+        } catch (Full full) {
+            // every packet the tile's bytes can hold is in the sequence
         }
+        limit.charge(pi.steps);
         return pi;
     }
 
@@ -167,50 +215,69 @@ public final class PacketIterator {
         return packets[4 * i + 3];
     }
 
+    private void step() throws JpxException {
+        if (++steps > stepLimit) throw WorkLimit.exceeded(limitMax);
+    }
+
     private void emit(int l, int r, int c, int p) throws JpxException {
-        int index = l * stepL + r * stepR + c * stepC + p;
-        if (index < 0 || index >= include.length) throw new JpxException("packet index out of range");
-        if (include[index]) return;
-        include[index] = true;
-        if (4 * count + 4 > packets.length) packets = java.util.Arrays.copyOf(packets, packets.length * 2);
+        step();
+        long index = l * (long) stepL + r * (long) stepR + c * (long) stepC + p;
+        if (!include.add(index)) return;
+        if (4 * count + 4 > packets.length) packets = Arrays.copyOf(packets, packets.length * 2);
         packets[4 * count] = l;
         packets[4 * count + 1] = r;
         packets[4 * count + 2] = c;
         packets[4 * count + 3] = p;
         count++;
+        if (count >= maxPackets) throw FULL;
+    }
+
+    /** True when some component in [comp0, comp1) has precincts at a resolution in [res0, res1). */
+    private boolean anyPrecincts(int res0, int comp0, int res1, int comp1) {
+        for (int r = res0; r < Math.min(res1, compsAt.length); r++) {
+            for (int c : compsAt[r]) if (c >= comp0 && c < comp1) return true;
+        }
+        return false;
     }
 
     private void run(int prg, int res0, int comp0, int lay0, int res1, int comp1, int lay1) throws JpxException {
         if (comp0 >= numComps || comp1 > numComps) throw new JpxException("progression component range " + comp0 + ".." + comp1);
+        if (prg < Markers.LRCP || prg > Markers.CPRL) throw new JpxException("unknown progression order " + prg);
+        // a range with no precincts emits nothing, whatever the order
+        if (lay0 >= lay1 || !anyPrecincts(res0, comp0, res1, comp1)) return;
+        res1 = Math.min(res1, compsAt.length);
         switch (prg) {
             case Markers.LRCP:
                 for (int l = lay0; l < lay1; l++)
                     for (int r = res0; r < res1; r++)
-                        for (int c = comp0; c < comp1; c++) {
-                            if (r >= numRes[c]) continue;
+                        for (int c : compsAt[r]) {
+                            if (c < comp0 || c >= comp1) continue;
                             for (int p = 0, n = pw[c][r] * ph[c][r]; p < n; p++) emit(l, r, c, p);
                         }
                 break;
             case Markers.RLCP:
                 for (int r = res0; r < res1; r++)
                     for (int l = lay0; l < lay1; l++)
-                        for (int c = comp0; c < comp1; c++) {
-                            if (r >= numRes[c]) continue;
+                        for (int c : compsAt[r]) {
+                            if (c < comp0 || c >= comp1) continue;
                             for (int p = 0, n = pw[c][r] * ph[c][r]; p < n; p++) emit(l, r, c, p);
                         }
                 break;
             case Markers.RPCL: {
                 long[] d = minStep(0, numComps);
                 if (d == null) return;
-                for (int r = res0; r < res1; r++)
+                for (int r = res0; r < res1; r++) {
+                    if (compsAt[r].length == 0) continue;
                     for (long y = ty0; y < ty1; y += d[1] - (y % d[1]))
                         for (long x = tx0; x < tx1; x += d[0] - (x % d[0]))
-                            for (int c = comp0; c < comp1; c++) {
-                                if (r >= numRes[c]) continue;
+                            for (int c : compsAt[r]) {
+                                if (c < comp0 || c >= comp1) continue;
+                                step();
                                 int p = precinctAt(c, r, x, y);
                                 if (p < 0) continue;
                                 for (int l = lay0; l < lay1; l++) emit(l, r, c, p);
                             }
+                }
                 break;
             }
             case Markers.PCRL: {
@@ -220,6 +287,8 @@ public final class PacketIterator {
                     for (long x = tx0; x < tx1; x += d[0] - (x % d[0]))
                         for (int c = comp0; c < comp1; c++)
                             for (int r = res0; r < Math.min(res1, numRes[c]); r++) {
+                                step();
+                                if (pw[c][r] == 0 || ph[c][r] == 0) continue;
                                 int p = precinctAt(c, r, x, y);
                                 if (p < 0) continue;
                                 for (int l = lay0; l < lay1; l++) emit(l, r, c, p);
@@ -230,9 +299,11 @@ public final class PacketIterator {
                 for (int c = comp0; c < comp1; c++) {
                     long[] d = minStep(c, c + 1);
                     if (d == null) return;
+                    if (!anyPrecincts(res0, c, res1, c + 1)) continue;
                     for (long y = ty0; y < ty1; y += d[1] - (y % d[1]))
                         for (long x = tx0; x < tx1; x += d[0] - (x % d[0]))
                             for (int r = res0; r < Math.min(res1, numRes[c]); r++) {
+                                step();
                                 int p = precinctAt(c, r, x, y);
                                 if (p < 0) continue;
                                 for (int l = lay0; l < lay1; l++) emit(l, r, c, p);
@@ -288,5 +359,44 @@ public final class PacketIterator {
         long prcj = (ceilDiv(y, cdy) >> pdy[c][r]) - (try0 >> pdy[c][r]);
         long p = prci + prcj * pw[c][r];
         return p < 0 || p >= (long) pw[c][r] * ph[c][r] ? -1 : (int) p;
+    }
+
+    /** An open-addressing set of non-negative longs. */
+    static final class LongSet {
+        private long[] keys = new long[64];
+        private int size;
+
+        /** Adds {@code k} (>= 0); false if it was already there. */
+        boolean add(long k) {
+            if (2 * (size + 1) > keys.length) grow();
+            if (insert(keys, k)) {
+                size++;
+                return true;
+            }
+            return false;
+        }
+
+        private static boolean insert(long[] t, long k) {
+            int mask = t.length - 1;
+            int i = (int) (mix(k) & mask);
+            long stored = k + 1; // 0 = empty slot
+            while (t[i] != 0) {
+                if (t[i] == stored) return false;
+                i = (i + 1) & mask;
+            }
+            t[i] = stored;
+            return true;
+        }
+
+        private void grow() {
+            long[] t = new long[keys.length * 2];
+            for (long s : keys) if (s != 0) insert(t, s - 1);
+            keys = t;
+        }
+
+        private static long mix(long k) {
+            k *= 0x9E3779B97F4A7C15L;
+            return k ^ (k >>> 29);
+        }
     }
 }

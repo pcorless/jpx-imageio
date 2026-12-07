@@ -344,7 +344,7 @@ code, which isn't ported). `Jpeg2000Layout` decides, ORIGINAL:
   JP2: it is what JAI's JPEG 2000 writer writes under that name, a JP2 file is what a user of a
   generic name expects, and PDF's `JPXDecode` takes a JP2 file too (the dictionary's colour space
   wins over the file's). A host that wants the bare codestream asks for `j2k`. The writer is new in
-  0.1.1, so no release wrote a codestream under `jpeg2000`.
+  0.2.0, so no release wrote a codestream under `jpeg2000`.
 - **Two SPIs, one writer:** an `ImageWriter` isn't told which name it was looked up by, so the
   format is the SPI's (`Jp2ImageWriterSpi`, `Jpeg2000ImageWriterSpi`), and
   `Jpeg2000ImageWriteParam.setFormat` overrides it for a host holding either writer.

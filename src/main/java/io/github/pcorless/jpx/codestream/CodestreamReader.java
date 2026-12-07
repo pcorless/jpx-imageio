@@ -31,7 +31,7 @@
  *     OpenJPEG's scan for the next known marker.
  *   - Part 2 (MCT/MCC/MCO/CBD) and HTJ2K (CAP Part 15, HT code-blocks) are rejected as
  *     unsupported rather than silently mis-decoded.
- *   - D-25: a tile shares the main-header coding parameters until its own tile-part header
+ *   - D-26: a tile shares the main-header coding parameters until its own tile-part header
  *     changes them (OpenJPEG copies them per tile), so tile-parts cost nothing per component.
  *   Syntax: ITU-T T.800 (06/2019) Annex A.
  */

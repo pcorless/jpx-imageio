@@ -126,7 +126,7 @@ public final class Jpeg2000Decoder {
     /**
      * Tile and packet bookkeeping (see {@link WorkLimit}) a decode may do beyond one unit per
      * sample of its output and of its largest tile: the work grows with what a stream holds, but a
-     * stream that holds nothing can't ask for unbounded work (D-25). The 3,744 corpus streams need
+     * stream that holds nothing can't ask for unbounded work (D-26). The 3,744 corpus streams need
      * at most 133,644 units, and at most 0.04 per sample above a million samples.
      */
     static final long WORK_FLOOR = 1L << 22;

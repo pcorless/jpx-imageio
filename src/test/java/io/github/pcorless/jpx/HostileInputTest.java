@@ -36,7 +36,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Small streams that asked for far more memory or time than their declared size explains (GH-6,
- * DECISIONS.md D-25). Each one is built here; before the fix each ran out of a 1 GB heap or took
+ * DECISIONS.md D-26). Each one is built here; before the fix each ran out of a 1 GB heap or took
  * minutes. They must now decode or fail with a JpxException, quickly.
  */
 public class HostileInputTest {

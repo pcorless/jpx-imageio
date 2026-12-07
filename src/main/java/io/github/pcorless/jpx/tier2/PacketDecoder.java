@@ -20,7 +20,7 @@
  *   OpenJPEG does by default); no HT code-block branch (rejected in CodestreamReader).
  *   Changed: data chunks are (array, offset, length) references; tile-part data is read
  *   across tile-part boundaries through one concatenated view; the packet sequence comes
- *   from PacketIterator.
+ *   from PacketIterator; a code-block's coding passes are capped at 3 (Mb + s) - 2 (GH-6).
  *   Syntax: ITU-T T.800 B.9-B.10.
  */
 /*
@@ -77,6 +77,13 @@ import io.github.pcorless.jpx.tile.TileLayout.Segment;
 
 /** Reads a tile's packets into its code-blocks' segment lists (tier-2 decoding). */
 public final class PacketDecoder {
+
+    /**
+     * The most coding passes a code-block can have: 3 (Mb + s) - 2 (T.800 D.3), with Mb at most
+     * 31 + 7 = 38 bit-planes from the exponent and guard bits (E.1) and an ROI shift s of at most
+     * 255 (A.6.3). Without a cap, every layer could add 164 passes to a code-block.
+     */
+    static final int MAX_PASSES = 3 * (38 + 255) - 2;
 
     private final TileLayout tile;
     private final TileCoding tcp;
@@ -208,6 +215,7 @@ public final class PacketDecoder {
                 for (CodeBlock cb : prc.codeBlocks) {
                     cb.numSegs = 0;
                     cb.realNumSegs = 0;
+                    cb.passes = 0;
                 }
             }
         }
@@ -266,6 +274,11 @@ public final class PacketDecoder {
                     cblk.numLenBits = 3;
                 }
                 cblk.numNewPasses = numPasses();
+                cblk.passes += cblk.numNewPasses;
+                if (cblk.passes > MAX_PASSES) {
+                    throw new JpxException("code-block with " + cblk.passes + " coding passes (" + MAX_PASSES
+                            + " at most)");
+                }
                 cblk.numLenBits += commaCode();
                 int segno = 0;
                 if (cblk.numSegs == 0) {

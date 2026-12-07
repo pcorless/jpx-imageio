@@ -112,6 +112,7 @@ import io.github.pcorless.jpx.JpxException;
 import io.github.pcorless.jpx.codestream.Codestream;
 import io.github.pcorless.jpx.codestream.Codestream.ComponentCoding;
 import io.github.pcorless.jpx.internal.Parallel;
+import io.github.pcorless.jpx.internal.WorkLimit;
 import io.github.pcorless.jpx.tier1.CodeBlockDecoder;
 import io.github.pcorless.jpx.tier2.PacketDecoder;
 import io.github.pcorless.jpx.tier2.PacketIterator;
@@ -165,8 +166,15 @@ public final class TileDecoder {
     /** Decodes one tile; {@code threads} may be used for its code-blocks and transforms. */
     public DecodedComponent[] decode(Codestream cs, int tileIndex, int reduce, Jpeg2000Threads threads)
             throws JpxException {
-        TileLayout tile = TileLayout.build(cs, tileIndex, reduce);
-        PacketIterator pi = PacketIterator.of(cs, tile);
+        return decode(cs, tileIndex, reduce, threads, WorkLimit.NONE);
+    }
+
+    /** As {@link #decode(Codestream, int, int, Jpeg2000Threads)}, counting its bookkeeping against {@code limit}. */
+    public DecodedComponent[] decode(Codestream cs, int tileIndex, int reduce, Jpeg2000Threads threads,
+                                     WorkLimit limit) throws JpxException {
+        TileLayout tile = TileLayout.build(cs, tileIndex, reduce, limit);
+        Codestream.Tile t = cs.tile(tileIndex);
+        PacketIterator pi = PacketIterator.of(cs, tile, t == null ? 0 : t.headerBytes(), limit);
         PacketDecoder.decode(cs, tile, pi);
         int nc = tile.components.length;
         int[][] ints = new int[nc][];

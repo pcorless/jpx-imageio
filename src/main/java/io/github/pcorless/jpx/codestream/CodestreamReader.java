@@ -31,6 +31,8 @@
  *     OpenJPEG's scan for the next known marker.
  *   - Part 2 (MCT/MCC/MCO/CBD) and HTJ2K (CAP Part 15, HT code-blocks) are rejected as
  *     unsupported rather than silently mis-decoded.
+ *   - D-26: a tile shares the main-header coding parameters until its own tile-part header
+ *     changes them (OpenJPEG copies them per tile), so tile-parts cost nothing per component.
  *   Syntax: ITU-T T.800 (06/2019) Annex A.
  */
 /*
@@ -86,6 +88,7 @@ import io.github.pcorless.jpx.codestream.Codestream.TilePart;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.TreeMap;
 
@@ -99,6 +102,8 @@ public final class CodestreamReader {
     /** Per-component "set by COC / QCC in the header being read" (D-9). */
     private boolean[] cocSet;
     private boolean[] qccSet;
+    /** Some cocSet / qccSet entry has been set since they were last cleared. */
+    private boolean precedenceSet;
     private final TreeMap<Integer, byte[]> ppm = new TreeMap<>();
     private final List<TilePart> partsInOrder = new ArrayList<>();
 
@@ -359,6 +364,7 @@ public final class CodestreamReader {
         int q = readSPCod(tccp, p + room + 1, segEnd);
         if (q != segEnd) throw new JpxException("COC marker has trailing bytes");
         cocSet[c] = true;
+        precedenceSet = true;
     }
 
     /** SPcod / SPcoc into tccp (csty already set); returns the position after it. */
@@ -415,6 +421,7 @@ public final class CodestreamReader {
         int c = componentIndex(p, segEnd);
         readSQcd(tcp.components[c], p + room, segEnd);
         qccSet[c] = true;
+        precedenceSet = true;
     }
 
     private void readSQcd(ComponentCoding tccp, int p, int segEnd) throws JpxException {
@@ -555,6 +562,12 @@ public final class CodestreamReader {
         tile.ppt.set(z, b);
     }
 
+    /** Tile-part header markers that change the tile's coding parameters. */
+    private static boolean isCodingMarker(int m) {
+        return m == Markers.COD || m == Markers.COC || m == Markers.QCD || m == Markers.QCC || m == Markers.POC
+                || m == Markers.RGN;
+    }
+
     // ------------------------------------------------------------------------------------------
     // tile-parts (opj_j2k_read_sot, opj_j2k_read_tile_header, opj_j2k_read_sod)
 
@@ -586,7 +599,7 @@ public final class CodestreamReader {
         if (isot >= cs.tiles.length) throw new JpxException("SOT: tile " + isot + " out of range");
         Tile tile = cs.tiles[isot];
         if (tile == null) {
-            tile = new Tile(isot, cs.defaults.clone());
+            tile = new Tile(isot, cs.defaults);
             cs.tiles[isot] = tile;
         }
         // A.4.2: tile-parts of a tile appear in order
@@ -617,9 +630,10 @@ public final class CodestreamReader {
         // tile-part header markers: precedence flags apply per header (D-9); the first tile-part
         // of a tile starts from the main-header values, later ones refine the tile's own
         boolean first = tpsot == 0;
-        if (first) {
-            cocSet = new boolean[cs.components.length];
-            qccSet = new boolean[cs.components.length];
+        if (first && precedenceSet) {
+            Arrays.fill(cocSet, false);
+            Arrays.fill(qccSet, false);
+            precedenceSet = false;
         }
         int p = segEnd;
         for (;;) {
@@ -636,7 +650,7 @@ public final class CodestreamReader {
             }
             int body = p + 4;
             int se = segmentEnd(p + 2, partEnd);
-            TileCoding tcp = tile.coding;
+            TileCoding tcp = isCodingMarker(m) ? tile.ownCoding() : tile.coding;
             switch (m) {
                 case Markers.COD:
                     readCod(tcp, body, se);

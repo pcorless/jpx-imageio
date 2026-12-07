@@ -69,7 +69,9 @@ import io.github.pcorless.jpx.jp2.Jp2Reader;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Set;
 
 /** The parsed headers of a JP2 file or bare codestream: everything known before decoding. */
 public final class Jpeg2000Headers {
@@ -127,7 +129,10 @@ public final class Jpeg2000Headers {
      */
     public int maxReduce() {
         int max = Codestream.MAX_RESOLUTIONS;
+        // tiles share the main-header coding unless their own headers change it: look at each once
+        Set<Codestream.TileCoding> seen = Collections.newSetFromMap(new IdentityHashMap<>());
         for (int t = 0; t < codestream.numTiles(); t++) {
+            if (!seen.add(codestream.coding(t))) continue;
             for (Codestream.ComponentCoding cc : codestream.coding(t).components) {
                 max = Math.min(max, cc.numResolutions - 1);
             }

@@ -68,7 +68,9 @@ package io.github.pcorless.jpx;
 import io.github.pcorless.jpx.codestream.Codestream;
 import io.github.pcorless.jpx.codestream.CodestreamReader;
 import io.github.pcorless.jpx.internal.Parallel;
+import io.github.pcorless.jpx.internal.WorkLimit;
 import io.github.pcorless.jpx.jp2.Jp2Channels;
+import io.github.pcorless.jpx.jp2.Jp2Header;
 import io.github.pcorless.jpx.tile.TileDecoder;
 import io.github.pcorless.jpx.tile.TileDecoder.DecodedComponent;
 
@@ -120,6 +122,14 @@ public final class Jpeg2000Decoder {
      * JPEG 2000 streams from real PDFs holds 60 million (DECISIONS.md D-22).
      */
     public static final long DEFAULT_MAX_SAMPLES = 1L << 28;
+
+    /**
+     * Tile and packet bookkeeping (see {@link WorkLimit}) a decode may do beyond one unit per
+     * sample of its output and of its largest tile: the work grows with what a stream holds, but a
+     * stream that holds nothing can't ask for unbounded work (D-26). The 3,744 corpus streams need
+     * at most 133,644 units, and at most 0.04 per sample above a million samples.
+     */
+    static final long WORK_FLOOR = 1L << 22;
 
     private Jpeg2000Decoder() {
     }
@@ -209,8 +219,24 @@ public final class Jpeg2000Decoder {
         long max = o.maxSamples > 0 ? o.maxSamples : defaultMaxSamples();
         Component[] comps = decode(cs, o.reduce, a[0], a[1], a[2], a[3], o.progress, threads, max);
         warnings.addAll(cs.warnings());
-        if (h.jp2 != null) comps = Jp2Channels.apply(h.jp2, comps, warnings);
+        if (h.jp2 != null) {
+            checkPaletteOutput(h.jp2, comps, max);
+            comps = Jp2Channels.apply(h.jp2, comps, warnings);
+        }
         return new Jpeg2000Image(comps, h.jp2, warnings);
+    }
+
+    /**
+     * A palette turns each component it maps into up to 255 full-size channels: hold the result to
+     * the sample limit too, before {@link Jp2Channels#apply} allocates it (GH-6).
+     */
+    private static void checkPaletteOutput(Jp2Header jp2, Component[] comps, long max) throws JpxException {
+        if (jp2.palette == null || jp2.componentMapping == null) return;
+        long samples = 0;
+        for (Jp2Header.ComponentMapping m : jp2.componentMapping) {
+            if (m.component < comps.length) samples += (long) comps[m.component].width * comps[m.component].height;
+        }
+        if (samples > max) throw JpxException.tooLarge("palette output", samples, max);
     }
 
     /** Decodes the codestream in {@code data[offset, offset + length)} with {@code reduce} levels discarded. */
@@ -298,6 +324,7 @@ public final class Jpeg2000Decoder {
             for (int c = 0; c < nc; c++) samples[c] = new int[cw[c] * ch[c]];
         }
         Jpeg2000Threads inner = tiles ? Jpeg2000Threads.NONE : threads;
+        WorkLimit work = new WorkLimit(WORK_FLOOR + output + tileSamples);
         Parallel.forEach(tiles ? threads : Jpeg2000Threads.NONE, total, () -> {
             TileDecoder decoder = new TileDecoder();
             return item -> {
@@ -306,7 +333,7 @@ public final class Jpeg2000Decoder {
                     cs.warningsSink("tile " + t + " has no tile-parts; left empty");
                     return;
                 }
-                DecodedComponent[] tile = decoder.decode(cs, t, reduce, inner);
+                DecodedComponent[] tile = decoder.decode(cs, t, reduce, inner, work);
                 for (int c = 0; c < nc; c++) {
                     DecodedComponent dc = tile[c];
                     if (!tiles && dc.x0 == cx0[c] && dc.y0 == cy0[c] && dc.width() == cw[c] && dc.height() == ch[c]) {

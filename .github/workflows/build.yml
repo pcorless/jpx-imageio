@@ -1,10 +1,11 @@
-# Clean-machine build on every push and pull request: Maven on the lowest supported JDK (11) and
+# Clean-machine build on every pull request and every push to main: Maven on the lowest supported JDK (11) and
 # the current LTS (21), and the Gradle build (Gradle 9 runs on 17+; it compiles and tests with
 # its Java 11 toolchain).
 name: build
 
 on:
   push:
+    branches: [ main ]
   pull_request:
 
 permissions:

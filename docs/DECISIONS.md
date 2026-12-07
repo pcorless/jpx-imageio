@@ -357,3 +357,39 @@ code, which isn't ported). `Jpeg2000Layout` decides, ORIGINAL:
   colorants and TRCs), else refused: writing sRGB for it would silently change the colours, and
   J2K remains for writing the components as they are.
 
+## D-26 Work bounded by what a stream holds, not by what it declares (2026-12-06)
+
+- **Observed (GH-6):** five small crafted codestreams got past the sample limit (D-22) because they
+  cost memory or time without holding samples. In a 1 GB heap:
+  - 16384 components and 100 empty tile-parts (50 KB): every SOT copied the coding defaults, about
+    1.1 KB per component, so the read ran out of heap before any check.
+  - 65535 layers x 4000 components (12 KB): the packet iterator built its 2^28-entry include table
+    and the whole packet list before reading a byte of packet data. Out of heap.
+  - TERMALL with 164 passes per layer (512 KB): segment arrays grew 10 at a time, and nothing capped
+    the passes. Quadratic, 81 s.
+  - Every component subsampled out of the tile (49 KB): with no precincts the include-table cap was
+    0, but LRCP still looped 65535 x 33 x 16384 times. 98 s per tile.
+  - A 255-column palette over one 4096 x 4096 component (1.7 KB): `decodeImage` checked the
+    limit, then expanded to 255 channels. The ImageIO reader already counted them.
+  - Also, RPCL with 1x1 precincts on a 2048 x 2048 tile (12 KB): about 8 million precinct and
+    code-block objects, out of heap. The per-tile cap of 2^24 elements allowed about 4 GB of them.
+- **Measured:** over the 3,744 corpus streams the bookkeeping (tile-component structures, packet
+  order steps, 16 per precinct or code-block) is at most 133,644 units per decode. Above a million
+  samples it is at most 0.04 per sample of output.
+- **Decision:**
+  - A tile shares the main-header coding until its tile-part header changes it (COD, COC, QCD, QCC,
+    POC or RGN). OpenJPEG copies it per tile.
+  - A tile's packet sequence stops after as many packets as its header bytes (packet data plus
+    PPT/PPM). Every packet takes at least one byte, so the packets past that could never be read.
+  - The progression loops visit only component/resolution pairs with precincts. The include table
+    is a hash set of the packets emitted, not a table of every possible one.
+  - A code-block may carry at most 3 (38 + 255) - 2 = 877 coding passes: the most any Mb (exponent
+    31 + 7 guard bits) and ROI shift (255) allow, so no valid stream is refused. Segment arrays grow
+    by doubling.
+  - A decode may do 2^22 units of bookkeeping plus one per sample of its output and of its largest
+    tile, counted as the tiles are built (`WorkLimit`). It fails before allocating, with an
+    `isUnsupported()` `JpxException`. That is 25x the corpus at its densest, so the sample limit stays
+    the one knob, with no new property.
+  - `decodeImage` checks the palette's output against the sample limit before expanding it.
+- **Result:** each stream above now decodes or is refused in under 0.4 s and 250 MB.
+  `HostileInputTest` covers each one. The corpus decodes identically at reduce 0 and 2.

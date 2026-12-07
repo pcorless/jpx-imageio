@@ -58,5 +58,10 @@ Anything a crafted input can make the decoder do beyond failing cleanly, for exa
 - Header values are range-checked before use; offsets and sizes are computed in `long`; component,
   tile, precinct and code-block counts are bounded.
 - The sample limit above, checked before any allocation (`docs/DECISIONS.md` D-22).
+- Work bounded by what a stream holds (D-26, since 0.1.1). Tile-parts don't copy per-component
+  state, a tile's packets are capped by its bytes, and code-blocks by their possible coding passes.
+  The tile and packet bookkeeping is limited to 2^22 steps plus one per output sample, and a
+  palette's output counts against the sample limit.
 - Hostile-input fixtures (`src/test/resources/fixtures/hostile`, `jp2mut`) run in every build.
+- Crafted bombs for each of those limits (`HostileInputTest`) run in every build.
 - Mutation fuzzing of the fixtures; no coverage-guided fuzzing yet.
